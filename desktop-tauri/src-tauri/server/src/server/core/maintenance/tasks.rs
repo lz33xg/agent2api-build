@@ -116,12 +116,37 @@ pub(super) async fn complete_magpie_plugin(
     items.push(types::item(&catalog_raw, items.len(), &snapshots));
 
     let manual = recorder.run.source == "manual";
+    // 「自动更新插件」开关在插件设置里（默认开启）；手动点「检查」只提示不自动装，
+    // 仅自动检查轮次且开启自动更新时才自动升级符合条件的 Magpie 官方脚本插件。
+    let auto_update_enabled = !manual
+        && plugin_host::settings::current().auto_update
+        && crate::server::config::scheduled_settings().magpie_plugin_check.enabled;
     let updates_started = std::time::Instant::now();
     match plugin_host::script::refresh_update_outcomes(manual).await {
         Ok(outcomes) => {
+            let auto_results = if auto_update_enabled {
+                plugin_host::script::auto_update_magpie_scripts(&outcomes).await
+            } else {
+                Vec::new()
+            };
             let per_item_ms = updates_started.elapsed().as_millis().min(i64::MAX as u128) as i64;
             for outcome in outcomes {
-                let (status, change_label, message) = if let Some(error) = outcome.error {
+                let auto_item = auto_results.iter().find(|item| item.id == outcome.id);
+                let (status, change_label, message) = if let Some(result) = auto_item {
+                    if let Some(error) = &result.error {
+                        (
+                            "failed",
+                            "自动更新失败".to_string(),
+                            format!("自动更新 Magpie 脚本插件失败：{error}"),
+                        )
+                    } else {
+                        (
+                            "refreshed",
+                            format!("已自动更新 {} → {}", result.from, result.to),
+                            format!("已自动更新到最新版本 {}（原为 {}）", result.to, result.from),
+                        )
+                    }
+                } else if let Some(error) = outcome.error {
                     let label = if error.starts_with("GitHub 仓库不存在")
                         || error.starts_with("GitHub 仓库或对应分支不存在")
                         || error.contains("已隐藏或不存在")

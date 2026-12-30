@@ -45,6 +45,7 @@ pub use runtime::{
 };
 pub use updates::check as check_updates;
 pub(crate) use updates::{refresh_outcomes as refresh_update_outcomes, snapshot as updates_snapshot};
+pub(crate) use updates::auto_update_magpie as auto_update_magpie_scripts;
 pub(crate) use catalog::{refresh_now as refresh_catalog_now, status as catalog_status};
 pub(crate) use model_catalog::refresh_if_active as refresh_model_catalog_if_active;
 pub fn refresh_catalog() -> serde_json::Value {

@@ -64,6 +64,97 @@ pub(crate) struct CheckOutcome {
     pub source_label: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AutoUpdateResult {
+    pub id: String,
+    pub name: String,
+    pub from: String,
+    pub to: String,
+    pub error: Option<String>,
+}
+
+/// 从一次更新检查结果中筛出允许自动安装的 Magpie 脚本插件 id。
+///
+/// 仅允许：已安装且启用、来源为 Magpie 官方分发索引（`PackageSource::Magpie`）、
+/// 检查无错误且 `available`、目标版本严格高于当前版本。
+/// npm 直装、GitHub 源、本地上传包与已停用插件一律不在自动更新范围内。
+pub(crate) fn auto_update_candidates(outcomes: &[CheckOutcome], packages: &[Package]) -> Vec<String> {
+    outcomes
+        .iter()
+        .filter(|outcome| outcome.available && outcome.error.is_none())
+        .filter(|outcome| {
+            crate::server::core::update::compare_versions(&outcome.latest, &outcome.current) == Some(1)
+        })
+        .filter_map(|outcome| {
+            packages
+                .iter()
+                .find(|package| package.id == outcome.id && package.enabled
+                    && matches!(&package.source, Some(PackageSource::Magpie { .. })))
+                .map(|package| package.id.clone())
+        })
+        .collect()
+}
+
+/// 在 Magpie 定时检查之后自动更新符合条件的已安装 Magpie 脚本插件。
+///
+/// 复用与手动「更新」相同的下载、校验、依赖安装、配置继承与热切换链路（
+/// `operations` 的状态机在 `active` 期间天然串行防重入），不并发触发多个脚本任务。
+/// 返回逐项结果供维护记录展示。
+pub(crate) async fn auto_update_magpie(outcomes: &[CheckOutcome]) -> Vec<AutoUpdateResult> {
+    let registry = match super::storage::read() {
+        Ok(registry) => registry,
+        Err(_) => return Vec::new(),
+    };
+    let ids = auto_update_candidates(outcomes, &registry.packages);
+    let mut results = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(package) = registry.packages.iter().find(|package| package.id == id) else { continue };
+        let name = package.name.clone();
+        let from = package.version.clone();
+        let outcome = outcomes.iter().find(|outcome| outcome.id == id);
+        let latest = outcome.map(|o| o.latest.clone()).unwrap_or_default();
+        let target = format!("magpie:{name}");
+        // 与 `operations::install` 同一口径构造来源与 target，但不走 spawn_task，
+        // 直接在当前任务里 await 完成后再处理下一个插件（避免同时抢 `active` 锁）。
+        let source = match super::source::InstallSource::parse(&target, &latest) {
+            Ok(source) => source,
+            Err(error) => {
+                results.push(AutoUpdateResult { id: id.clone(), name, from, to: latest, error: Some(error) });
+                continue;
+            }
+        };
+        let begin_target = json!({
+            "id": id.clone(), "name": name.clone(), "source": target, "version": latest.clone(),
+        });
+        if let Err(error) = super::operations::begin("update", begin_target) {
+            results.push(AutoUpdateResult { id: id.clone(), name, from, to: latest, error: Some(error) });
+            continue;
+        }
+        let work = async {
+            let executable = super::bun::ensure().await?;
+            let (package, installed_latest) = source.download(false).await?;
+            let package = super::operations::auto_update_package(package, executable, &id).await?;
+            Ok::<_, String>((package, installed_latest))
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(300), work).await
+            .map_err(|_| format!("自动更新脚本插件 {name} 超时（5 分钟），已停止"))
+            .and_then(|r| r);
+        match result {
+            Ok((package, installed_latest)) => {
+                super::updates::record_installed(&package, installed_latest).await;
+                let to = package.version.clone();
+                super::operations::finished(Ok(()));
+                results.push(AutoUpdateResult { id: id.clone(), name, from, to, error: None });
+            }
+            Err(error) => {
+                super::operations::finished(Err(error.clone()));
+                results.push(AutoUpdateResult { id: id.clone(), name, from, to: latest, error: Some(error) });
+            }
+        }
+    }
+    results
+}
+
 fn update_lock() -> &'static AsyncMutex<()> {
     static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| AsyncMutex::new(()))
@@ -584,5 +675,58 @@ mod tests {
         );
         assert_eq!(transient.checked_at, 0);
         assert!(reuse_fresh_entry(Some(&transient), t0, t0 + 60_000).is_none());
+    }
+
+    fn outcome_for(id: &str, current: &str, latest: &str, available: bool) -> CheckOutcome {
+        CheckOutcome {
+            id: id.into(),
+            name: "@magpie-community/demo".into(),
+            current: current.into(),
+            latest: latest.into(),
+            available,
+            error: None,
+            source_label: "Magpie".into(),
+        }
+    }
+
+    #[test]
+    fn auto_update_candidates_only_pick_enabled_magpie_newer_versions() {
+        let zero_commit = "0".repeat(40);
+        let mut magpie_enabled = github_package("script-magpie-1", &zero_commit);
+        magpie_enabled.name = "@magpie-community/demo".into();
+        magpie_enabled.source = Some(PackageSource::Magpie { file: "a.tgz".into(), integrity: "sha512-x".into() });
+
+        let mut magpie_disabled = magpie_enabled.clone();
+        magpie_disabled.id = "script-magpie-disabled".into();
+        magpie_disabled.enabled = false;
+
+        let mut npm_pkg = github_package("script-npm-1", &zero_commit);
+        npm_pkg.source = None;
+
+        let packages = vec![magpie_enabled, magpie_disabled, npm_pkg];
+        let outcomes = vec![
+            outcome_for("script-magpie-1", "0.2.102", "0.2.111", true),
+            outcome_for("script-magpie-disabled", "0.2.102", "0.2.111", true),
+            outcome_for("script-npm-1", "1.0.0", "1.1.0", true),
+            // 版本回退 / 同版本不应触发
+            outcome_for("script-magpie-1", "0.2.111", "0.2.102", true),
+        ];
+        assert_eq!(
+            auto_update_candidates(&outcomes, &packages),
+            vec!["script-magpie-1".to_string()],
+            "仅启用中、Magpie 来源、严格更高版本参与自动更新"
+        );
+    }
+
+    #[test]
+    fn auto_update_candidates_skip_check_errors_and_invalid_versions() {
+        let zero_commit = "0".repeat(40);
+        let mut magpie = github_package("script-magpie-err", &zero_commit);
+        magpie.source = Some(PackageSource::Magpie { file: "a.tgz".into(), integrity: "sha512-x".into() });
+        let mut bad_version = outcome_for("script-magpie-err", "0.2.102", "latest", true);
+        let mut with_error = outcome_for("script-magpie-err", "0.2.102", "0.2.111", true);
+        with_error.error = Some("网络超时".into());
+        bad_version.error = None;
+        assert!(auto_update_candidates(&[with_error, bad_version], &[magpie]).is_empty());
     }
 }

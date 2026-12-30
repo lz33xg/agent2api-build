@@ -94,6 +94,16 @@ fn allow_catalog_fallback(
         }
 }
 
+/// 自动更新专用入口：在 `operations` 的 `active` 状态内同步 await 切换，
+/// 与手动更新共用同一套 `activate_installed_package`（保留启用状态、配置与别名）。
+pub(super) async fn auto_update_package(
+    package: super::storage::Package,
+    executable: std::path::PathBuf,
+    expected_id: &str,
+) -> Result<super::storage::Package, String> {
+    activate_installed_package(package, executable, Some(expected_id)).await
+}
+
 async fn activate_installed_package(
     mut package: super::storage::Package,
     executable: std::path::PathBuf,
